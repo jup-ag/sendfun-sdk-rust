@@ -3,10 +3,12 @@ use crate::constants::{
 	ATA_PROGRAM_ID, LAUNCHPAD_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 	TOKEN_2022_PROGRAM_ID,
 };
-use crate::math::amm::{self, QuoteError};
+use crate::math::amm;
 use crate::utils::{
-	DeriveTradeArgs, TradeAccounts, TradeMode, TradeStateFields,
-	TradeUserContext, derive_trade_accounts, partner_account,
+	BuildError, DeriveTradeArgs, MintInfo, TradeAccounts, TradeHookStep,
+	TradeLegInput, TradeMints, TradeMode, TradeStateFields, TradeUserContext,
+	append_trade_hooks, check_base_mint, derive_trade_accounts,
+	partner_account, trade_fees,
 };
 use solana_address::Address;
 
@@ -14,20 +16,16 @@ use solana_address::Address;
 pub struct BuyExactInParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub virtual_base_reserves: u64,
 	pub virtual_quote_reserves: u64,
 	pub fee_bps: u16,
 	pub slippage_bps: u16,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
-	/// The quote mint's transfer fee at the landing epoch. `None` only for a
-	/// mint without a transfer fee. A wrong value gives a wrong slippage limit.
-	pub quote_fee: Option<amm::MintFee>,
-	/// The base mint's transfer fee. Same rules as `quote_fee`.
-	pub base_fee: Option<amm::MintFee>,
 	/// Caps the fill at the supply left on the curve.
 	pub real_base_reserves: u64,
 	pub quote_amount: u64,
@@ -35,7 +33,8 @@ pub struct BuyExactInParams<'a> {
 
 pub fn buy_exact_in(
 	p: &BuyExactInParams<'_>,
-) -> Result<(solana_instruction::Instruction, amm::BuyQuote), QuoteError> {
+) -> Result<(solana_instruction::Instruction, amm::BuyQuote), BuildError> {
+	let fees = trade_fees(mints!(p))?;
 	let q = amm::buy_exact_in_with_fees(amm::BuyArgs {
 		amm: amm::AmmInput {
 			quote_reserves: p.virtual_quote_reserves,
@@ -43,25 +42,24 @@ pub fn buy_exact_in(
 			amount: p.quote_amount,
 			fee_bps: p.fee_bps,
 		},
-		quote_fee: p.quote_fee,
-		base_fee: p.base_fee,
+		quote_fee: fees.quote,
+		base_fee: fees.base,
 		// The program caps every buy at the supply left on the curve.
 		base_reserve_cap: Some(p.real_base_reserves),
 	})?;
 	// The program applies `min_amount_out` to the base that the buyer receives.
 	let min_base_out =
 		amm::calculate_slippage_down(q.base_to_user, p.slippage_bps)?;
-	let ix = build_buy_exact_in_instruction(&BuildBuyExactInParams {
-		user: p.user,
-		payer: p.payer,
-		base_mint: p.base_mint,
-		quote_mint: p.quote_mint,
-		partner: p.partner,
-		platform_config: p.platform_config,
-		quote_token_program: p.quote_token_program,
-		amount_in: p.quote_amount,
-		min_amount_out: min_base_out,
-	});
+	let ix = trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Buy,
+			mode: TradeMode::ExactIn,
+			amount: p.quote_amount,
+			limit: min_base_out,
+		},
+		mints!(p),
+	)?;
 	Ok((ix, q))
 }
 
@@ -69,20 +67,16 @@ pub fn buy_exact_in(
 pub struct BuyExactOutParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub virtual_base_reserves: u64,
 	pub virtual_quote_reserves: u64,
 	pub fee_bps: u16,
 	pub slippage_bps: u16,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
-	/// The quote mint's transfer fee at the landing epoch. `None` only for a
-	/// mint without a transfer fee. A wrong value gives a wrong slippage limit.
-	pub quote_fee: Option<amm::MintFee>,
-	/// The base mint's transfer fee. Same rules as `quote_fee`.
-	pub base_fee: Option<amm::MintFee>,
 	/// Caps the fill at the supply left on the curve.
 	pub real_base_reserves: u64,
 	pub base_amount: u64,
@@ -90,7 +84,8 @@ pub struct BuyExactOutParams<'a> {
 
 pub fn buy_exact_out(
 	p: &BuyExactOutParams<'_>,
-) -> Result<(solana_instruction::Instruction, amm::BuyQuote), QuoteError> {
+) -> Result<(solana_instruction::Instruction, amm::BuyQuote), BuildError> {
+	let fees = trade_fees(mints!(p))?;
 	let q = amm::buy_exact_out_with_fees(amm::BuyArgs {
 		amm: amm::AmmInput {
 			quote_reserves: p.virtual_quote_reserves,
@@ -98,27 +93,26 @@ pub fn buy_exact_out(
 			amount: p.base_amount,
 			fee_bps: p.fee_bps,
 		},
-		quote_fee: p.quote_fee,
-		base_fee: p.base_fee,
+		quote_fee: fees.quote,
+		base_fee: fees.base,
 		base_reserve_cap: Some(p.real_base_reserves),
 	})?;
 	// The program applies `max_amount_in` to the quote that the buyer sends,
 	// with the transfer fee.
 	let max_quote_in =
 		amm::calculate_slippage_up(q.quote_from_user, p.slippage_bps)?;
-	let ix = build_buy_exact_out_instruction(&BuildBuyExactOutParams {
-		user: p.user,
-		payer: p.payer,
-		base_mint: p.base_mint,
-		quote_mint: p.quote_mint,
-		partner: p.partner,
-		platform_config: p.platform_config,
-		quote_token_program: p.quote_token_program,
-		// The capped amount. The program refuses an `amount_out` above the
-		// supply left.
-		amount_out: q.base_to_user,
-		max_amount_in: max_quote_in,
-	});
+	let ix = trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Buy,
+			mode: TradeMode::ExactOut,
+			// The program refuses an `amount_out` whose gross is above the
+			// supply left.
+			amount: q.base_to_user,
+			limit: max_quote_in,
+		},
+		mints!(p),
+	)?;
 	Ok((ix, q))
 }
 
@@ -126,26 +120,23 @@ pub fn buy_exact_out(
 pub struct SellExactInParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub virtual_base_reserves: u64,
 	pub virtual_quote_reserves: u64,
 	pub fee_bps: u16,
 	pub slippage_bps: u16,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
-	/// The quote mint's transfer fee at the landing epoch. `None` only for a
-	/// mint without a transfer fee. A wrong value gives a wrong slippage limit.
-	pub quote_fee: Option<amm::MintFee>,
-	/// The base mint's transfer fee. Same rules as `quote_fee`.
-	pub base_fee: Option<amm::MintFee>,
 	pub base_amount: u64,
 }
 
 pub fn sell_exact_in(
 	p: &SellExactInParams<'_>,
-) -> Result<(solana_instruction::Instruction, amm::SellQuote), QuoteError> {
+) -> Result<(solana_instruction::Instruction, amm::SellQuote), BuildError> {
+	let fees = trade_fees(mints!(p))?;
 	let q = amm::sell_exact_in_with_fees(amm::SellArgs {
 		amm: amm::AmmInput {
 			quote_reserves: p.virtual_quote_reserves,
@@ -153,24 +144,23 @@ pub fn sell_exact_in(
 			amount: p.base_amount,
 			fee_bps: p.fee_bps,
 		},
-		quote_fee: p.quote_fee,
-		base_fee: p.base_fee,
+		quote_fee: fees.quote,
+		base_fee: fees.base,
 	})?;
 	// The program applies `min_amount_out` to the quote that the seller
 	// receives.
 	let min_quote_out =
 		amm::calculate_slippage_down(q.quote_to_user, p.slippage_bps)?;
-	let ix = build_sell_exact_in_instruction(&BuildSellExactInParams {
-		user: p.user,
-		payer: p.payer,
-		base_mint: p.base_mint,
-		quote_mint: p.quote_mint,
-		partner: p.partner,
-		platform_config: p.platform_config,
-		quote_token_program: p.quote_token_program,
-		amount_in: p.base_amount,
-		min_amount_out: min_quote_out,
-	});
+	let ix = trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Sell,
+			mode: TradeMode::ExactIn,
+			amount: p.base_amount,
+			limit: min_quote_out,
+		},
+		mints!(p),
+	)?;
 	Ok((ix, q))
 }
 
@@ -178,26 +168,23 @@ pub fn sell_exact_in(
 pub struct SellExactOutParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub virtual_base_reserves: u64,
 	pub virtual_quote_reserves: u64,
 	pub fee_bps: u16,
 	pub slippage_bps: u16,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
-	/// The quote mint's transfer fee at the landing epoch. `None` only for a
-	/// mint without a transfer fee. A wrong value gives a wrong slippage limit.
-	pub quote_fee: Option<amm::MintFee>,
-	/// The base mint's transfer fee. Same rules as `quote_fee`.
-	pub base_fee: Option<amm::MintFee>,
 	pub quote_amount: u64,
 }
 
 pub fn sell_exact_out(
 	p: &SellExactOutParams<'_>,
-) -> Result<(solana_instruction::Instruction, amm::SellQuote), QuoteError> {
+) -> Result<(solana_instruction::Instruction, amm::SellQuote), BuildError> {
+	let fees = trade_fees(mints!(p))?;
 	let q = amm::sell_exact_out_with_fees(amm::SellArgs {
 		amm: amm::AmmInput {
 			quote_reserves: p.virtual_quote_reserves,
@@ -205,24 +192,23 @@ pub fn sell_exact_out(
 			amount: p.quote_amount,
 			fee_bps: p.fee_bps,
 		},
-		quote_fee: p.quote_fee,
-		base_fee: p.base_fee,
+		quote_fee: fees.quote,
+		base_fee: fees.base,
 	})?;
 	// The program applies `max_amount_in` to the base that the seller sends,
 	// with the transfer fee.
 	let max_base_in =
 		amm::calculate_slippage_up(q.base_from_user, p.slippage_bps)?;
-	let ix = build_sell_exact_out_instruction(&BuildSellExactOutParams {
-		user: p.user,
-		payer: p.payer,
-		base_mint: p.base_mint,
-		quote_mint: p.quote_mint,
-		partner: p.partner,
-		platform_config: p.platform_config,
-		quote_token_program: p.quote_token_program,
-		amount_out: p.quote_amount,
-		max_amount_in: max_base_in,
-	});
+	let ix = trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Sell,
+			mode: TradeMode::ExactOut,
+			amount: p.quote_amount,
+			limit: max_base_in,
+		},
+		mints!(p),
+	)?;
 	Ok((ix, q))
 }
 
@@ -230,108 +216,116 @@ pub fn sell_exact_out(
 pub struct BuildBuyExactInParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
 	pub amount_in: u64,
 	pub min_amount_out: u64,
 }
 
-#[must_use]
 pub fn build_buy_exact_in_instruction(
 	p: &BuildBuyExactInParams<'_>,
-) -> solana_instruction::Instruction {
-	launchpad_trade_accounts!(
-		super::instructions::BuyExactIn,
-		&derived_trade_accounts!(p)
+) -> Result<solana_instruction::Instruction, BuildError> {
+	trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Buy,
+			mode: TradeMode::ExactIn,
+			amount: p.amount_in,
+			limit: p.min_amount_out,
+		},
+		mints!(p),
 	)
-	.instruction(super::instructions::BuyExactInInstructionArgs {
-		amount_in: p.amount_in,
-		min_amount_out: p.min_amount_out,
-	})
 }
 
 #[derive(Clone, Debug)]
 pub struct BuildBuyExactOutParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
 	pub amount_out: u64,
 	pub max_amount_in: u64,
 }
 
-#[must_use]
 pub fn build_buy_exact_out_instruction(
 	p: &BuildBuyExactOutParams<'_>,
-) -> solana_instruction::Instruction {
-	launchpad_trade_accounts!(
-		super::instructions::BuyExactOut,
-		&derived_trade_accounts!(p)
+) -> Result<solana_instruction::Instruction, BuildError> {
+	trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Buy,
+			mode: TradeMode::ExactOut,
+			amount: p.amount_out,
+			limit: p.max_amount_in,
+		},
+		mints!(p),
 	)
-	.instruction(super::instructions::BuyExactOutInstructionArgs {
-		amount_out: p.amount_out,
-		max_amount_in: p.max_amount_in,
-	})
 }
 
 #[derive(Clone, Debug)]
 pub struct BuildSellExactInParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
 	pub amount_in: u64,
 	pub min_amount_out: u64,
 }
 
-#[must_use]
 pub fn build_sell_exact_in_instruction(
 	p: &BuildSellExactInParams<'_>,
-) -> solana_instruction::Instruction {
-	launchpad_trade_accounts!(
-		super::instructions::SellExactIn,
-		&derived_trade_accounts!(p)
+) -> Result<solana_instruction::Instruction, BuildError> {
+	trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Sell,
+			mode: TradeMode::ExactIn,
+			amount: p.amount_in,
+			limit: p.min_amount_out,
+		},
+		mints!(p),
 	)
-	.instruction(super::instructions::SellExactInInstructionArgs {
-		amount_in: p.amount_in,
-		min_amount_out: p.min_amount_out,
-	})
 }
 
 #[derive(Clone, Debug)]
 pub struct BuildSellExactOutParams<'a> {
 	pub user: &'a Address,
 	pub payer: Option<&'a Address>,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	/// From [`MintInfo::load`].
+	pub base_mint_info: &'a MintInfo,
+	/// From [`MintInfo::load`].
+	pub quote_mint_info: &'a MintInfo,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
 	pub amount_out: u64,
 	pub max_amount_in: u64,
 }
 
-#[must_use]
 pub fn build_sell_exact_out_instruction(
 	p: &BuildSellExactOutParams<'_>,
-) -> solana_instruction::Instruction {
-	launchpad_trade_accounts!(
-		super::instructions::SellExactOut,
-		&derived_trade_accounts!(p)
+) -> Result<solana_instruction::Instruction, BuildError> {
+	trade(
+		&derived_trade_accounts!(p),
+		TradeArgs {
+			direction: TradeDirection::Sell,
+			mode: TradeMode::ExactOut,
+			amount: p.amount_out,
+			limit: p.max_amount_in,
+		},
+		mints!(p),
 	)
-	.instruction(super::instructions::SellExactOutInstructionArgs {
-		amount_out: p.amount_out,
-		max_amount_in: p.max_amount_in,
-	})
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -414,6 +408,28 @@ pub fn trade_data(args: TradeArgs) -> Vec<u8> {
 	trade_instruction(&TradeAccounts::default(), args).data
 }
 
+/// `apply_buy` and `apply_sell` write the curve before the transfers.
+pub(crate) const WRITES_MARKET: bool = true;
+
+fn trade(
+	accounts: &TradeAccounts,
+	args: TradeArgs,
+	mints: TradeMints<'_>,
+) -> Result<solana_instruction::Instruction, BuildError> {
+	check_base_mint(mints.base)?;
+	append_trade_hooks(
+		trade_instruction(accounts, args),
+		&TradeHookStep {
+			input: TradeLegInput {
+				accounts: *accounts,
+				direction: args.direction,
+			},
+			writes_market: WRITES_MARKET,
+			mints,
+		},
+	)
+}
+
 macro_rules! launchpad_trade_accounts {
 	($ty:path, $accounts:expr) => {{
 		let a: &TradeAccounts = $accounts;
@@ -440,18 +456,28 @@ macro_rules! launchpad_trade_accounts {
 }
 use launchpad_trade_accounts;
 
+macro_rules! mints {
+	($p:expr) => {
+		TradeMints {
+			base: $p.base_mint_info,
+			quote: $p.quote_mint_info,
+		}
+	};
+}
+use mints;
+
 macro_rules! derived_trade_accounts {
 	($p:expr) => {
 		derive(
 			&TradeStateFields {
-				base_mint: $p.base_mint,
-				quote_mint: $p.quote_mint,
+				base_mint: &$p.base_mint_info.address,
+				quote_mint: &$p.quote_mint_info.address,
 				platform_config: $p.platform_config,
 			},
 			TradeUserContext {
 				user: $p.user,
 				partner: $p.partner,
-				quote_token_program: $p.quote_token_program,
+				quote_token_program: &$p.quote_mint_info.token_program,
 			},
 			$p.payer,
 		)
@@ -512,12 +538,14 @@ mod tests {
 	};
 	use crate::constants::{
 		ATA_PROGRAM_ID, DEFAULT_PARTNER, LAUNCHPAD_PROGRAM_ID,
-		SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
+		SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_DECIMALS,
+		TOKEN_PROGRAM_ID, WSOL_MINT, WSOL_MINT_INFO,
 	};
 	use crate::launchpad::events::TradeEvent;
 	use crate::launchpad::types::TradeDirection;
 	use crate::math::amm::MintFee;
-	use crate::utils::{TradeAccounts, TradeMode};
+	use crate::transfer_fee::FeeSchedule;
+	use crate::utils::{MintInfo, TradeAccounts, TradeMode};
 	use solana_instruction::AccountMeta;
 
 	const BONDING_CURVE_INDEX: usize = 2;
@@ -530,6 +558,9 @@ mod tests {
 	const BASE_MINT: Address = Address::new_from_array([2u8; 32]);
 	const PARTNER: Address = Address::new_from_array([3u8; 32]);
 	const PLATFORM_CONFIG: Address = Address::new_from_array([4u8; 32]);
+
+	const BASE_MINT_INFO: MintInfo =
+		MintInfo::plain(BASE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_DECIMALS);
 
 	fn assert_derived_market_accounts(
 		ix: &solana_instruction::Instruction,
@@ -562,14 +593,14 @@ mod tests {
 		let ix = build_buy_exact_in_instruction(&BuildBuyExactInParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &WSOL_MINT,
+			base_mint_info: &BASE_MINT_INFO,
+			quote_mint_info: &WSOL_MINT_INFO,
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_PROGRAM_ID,
 			amount_in: 1_000,
 			min_amount_out: 900,
-		});
+		})
+		.unwrap();
 		assert_derived_market_accounts(&ix, &WSOL_MINT, &TOKEN_PROGRAM_ID);
 	}
 
@@ -578,14 +609,14 @@ mod tests {
 		let ix = build_buy_exact_out_instruction(&BuildBuyExactOutParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &WSOL_MINT,
+			base_mint_info: &BASE_MINT_INFO,
+			quote_mint_info: &WSOL_MINT_INFO,
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_PROGRAM_ID,
 			amount_out: 1_000,
 			max_amount_in: 1_100,
-		});
+		})
+		.unwrap();
 		assert_derived_market_accounts(&ix, &WSOL_MINT, &TOKEN_PROGRAM_ID);
 	}
 
@@ -594,14 +625,14 @@ mod tests {
 		let ix = build_sell_exact_in_instruction(&BuildSellExactInParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &WSOL_MINT,
+			base_mint_info: &BASE_MINT_INFO,
+			quote_mint_info: &WSOL_MINT_INFO,
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_PROGRAM_ID,
 			amount_in: 1_000,
 			min_amount_out: 900,
-		});
+		})
+		.unwrap();
 		assert_derived_market_accounts(&ix, &WSOL_MINT, &TOKEN_PROGRAM_ID);
 	}
 
@@ -610,14 +641,14 @@ mod tests {
 		let ix = build_sell_exact_out_instruction(&BuildSellExactOutParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &WSOL_MINT,
+			base_mint_info: &BASE_MINT_INFO,
+			quote_mint_info: &WSOL_MINT_INFO,
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_PROGRAM_ID,
 			amount_out: 1_000,
 			max_amount_in: 1_100,
-		});
+		})
+		.unwrap();
 		assert_derived_market_accounts(&ix, &WSOL_MINT, &TOKEN_PROGRAM_ID);
 	}
 
@@ -629,14 +660,18 @@ mod tests {
 		let ix = build_buy_exact_in_instruction(&BuildBuyExactInParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &quote_mint,
+			base_mint_info: &BASE_MINT_INFO,
+			quote_mint_info: &MintInfo::plain(
+				quote_mint,
+				TOKEN_2022_PROGRAM_ID,
+				TOKEN_DECIMALS,
+			),
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_2022_PROGRAM_ID,
 			amount_in: 1_000,
 			min_amount_out: 900,
-		});
+		})
+		.unwrap();
 		assert_derived_market_accounts(
 			&ix,
 			&quote_mint,
@@ -680,17 +715,22 @@ mod tests {
 		let (ix, quote) = buy_exact_in(&BuyExactInParams {
 			user: &USER,
 			payer: None,
-			base_mint: &event.base_mint,
-			quote_mint: &event.quote_mint,
+			base_mint_info: &MintInfo::plain(
+				event.base_mint,
+				TOKEN_2022_PROGRAM_ID,
+				TOKEN_DECIMALS,
+			),
+			quote_mint_info: &MintInfo::plain(
+				event.quote_mint,
+				TOKEN_PROGRAM_ID,
+				9,
+			),
 			virtual_base_reserves: event.virtual_base_reserves,
 			virtual_quote_reserves: event.virtual_quote_reserves,
 			fee_bps: 100,
 			slippage_bps: 100,
 			partner: &PARTNER,
 			platform_config: &event.platform_config,
-			quote_token_program: &TOKEN_PROGRAM_ID,
-			quote_fee: None,
-			base_fee: None,
 			real_base_reserves: event.real_base_reserves,
 			quote_amount: 1_000_000_000,
 		})
@@ -723,23 +763,20 @@ mod tests {
 
 	fn signed_buy_exact_out(
 		real_base_reserves: u64,
-		base_fee: Option<MintFee>,
+		base_mint_info: &MintInfo,
 		base_amount: u64,
 	) -> (u64, crate::math::amm::BuyQuote) {
 		let (ix, quote) = buy_exact_out(&BuyExactOutParams {
 			user: &USER,
 			payer: None,
-			base_mint: &BASE_MINT,
-			quote_mint: &WSOL_MINT,
+			base_mint_info,
+			quote_mint_info: &WSOL_MINT_INFO,
 			virtual_base_reserves: 1_000_000_000_000_000,
 			virtual_quote_reserves: 30_000_000_000,
 			fee_bps: 100,
 			slippage_bps: 100,
 			partner: &PARTNER,
 			platform_config: &PLATFORM_CONFIG,
-			quote_token_program: &TOKEN_PROGRAM_ID,
-			quote_fee: None,
-			base_fee,
 			real_base_reserves,
 			base_amount,
 		})
@@ -754,8 +791,11 @@ mod tests {
 
 	#[test]
 	fn buy_exact_out_signs_an_uncapped_request_unchanged() {
-		let (amount_out, quote) =
-			signed_buy_exact_out(500_000_000_000_000, None, 10_000_000_000);
+		let (amount_out, quote) = signed_buy_exact_out(
+			500_000_000_000_000,
+			&BASE_MINT_INFO,
+			10_000_000_000,
+		);
 		assert_eq!(quote.base_to_user, 10_000_000_000);
 		assert_eq!(amount_out, 10_000_000_000);
 	}
@@ -763,21 +803,28 @@ mod tests {
 	#[test]
 	fn buy_exact_out_clamps_a_request_over_the_supply_left() {
 		let (amount_out, quote) =
-			signed_buy_exact_out(1_000_000_000, None, 5_000_000_000);
+			signed_buy_exact_out(1_000_000_000, &BASE_MINT_INFO, 5_000_000_000);
 		assert_eq!(quote.base_to_user, 1_000_000_000);
 		assert_eq!(amount_out, 1_000_000_000);
 	}
 
 	#[test]
 	fn buy_exact_out_clamps_to_the_net_under_a_base_transfer_fee() {
-		let (amount_out, quote) = signed_buy_exact_out(
-			1_000_000_000,
-			Some(MintFee {
-				bps: 20,
-				maximum_fee: u64::MAX,
+		let fee = MintFee {
+			bps: 20,
+			maximum_fee: u64::MAX,
+		};
+		let base_mint_info = MintInfo {
+			transfer_fee: Some(FeeSchedule {
+				older: fee,
+				newer: fee,
+				newer_epoch: 0,
+				read_epoch: 0,
 			}),
-			5_000_000_000,
-		);
+			..BASE_MINT_INFO
+		};
+		let (amount_out, quote) =
+			signed_buy_exact_out(1_000_000_000, &base_mint_info, 5_000_000_000);
 		assert_eq!(quote.base_amount, 1_000_000_000);
 		assert_eq!(quote.base_to_user, 998_000_000);
 		assert_eq!(amount_out, 998_000_000);

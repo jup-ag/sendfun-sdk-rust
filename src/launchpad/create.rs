@@ -4,6 +4,7 @@ use crate::constants::{
 	TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use crate::nexus::pda::STAKING_CONFIG_ADDRESS;
+use crate::utils::MintInfo;
 use solana_address::Address;
 
 #[derive(Clone, Debug)]
@@ -12,11 +13,10 @@ pub struct BuildCreateTokenParams<'a> {
 	pub payer: Option<&'a Address>,
 	/// The wallet that claims the creator fees.
 	pub coin_creator: &'a Address,
-	pub base_mint: &'a Address,
-	pub quote_mint: &'a Address,
+	pub base_mint_info: &'a MintInfo,
+	pub quote_mint_info: &'a MintInfo,
 	pub partner: &'a Address,
 	pub platform_config: &'a Address,
-	pub quote_token_program: &'a Address,
 	pub name: &'a str,
 	pub symbol: &'a str,
 	pub uri: &'a str,
@@ -26,23 +26,26 @@ pub struct BuildCreateTokenParams<'a> {
 	pub dex_creator_fee_bps: u16,
 }
 
-/// `base_mint` must be the address of a new keypair. Sign the transaction with
-/// that keypair.
+/// `base_mint_info` is [`MintInfo::launch`] of a new keypair. Sign the
+/// transaction with that keypair.
 #[must_use]
 pub fn build_create_token_instruction(
 	p: &BuildCreateTokenParams<'_>,
 ) -> solana_instruction::Instruction {
+	let base_mint = &p.base_mint_info.address;
+	let quote_mint = &p.quote_mint_info.address;
+	let quote_token_program = &p.quote_mint_info.token_program;
 	let (bonding_curve, _) =
-		super::pda::find_bonding_curve_pda(p.base_mint, p.quote_mint);
+		super::pda::find_bonding_curve_pda(base_mint, quote_mint);
 	let (base_vault, _) = crate::utils::find_associated_token_pda(
 		&bonding_curve,
-		p.base_mint,
+		base_mint,
 		&TOKEN_2022_PROGRAM_ID,
 	);
 	let (quote_vault, _) = crate::utils::find_associated_token_pda(
 		&bonding_curve,
-		p.quote_mint,
-		p.quote_token_program,
+		quote_mint,
+		quote_token_program,
 	);
 	let (partner_config, _) = crate::nexus::pda::find_partner_config_pda(
 		p.platform_config,
@@ -50,25 +53,25 @@ pub fn build_create_token_instruction(
 	);
 	let (staking_reward_state, _) = crate::nexus::pda::find_reward_state_pda(
 		&STAKING_CONFIG_ADDRESS,
-		p.quote_mint,
+		quote_mint,
 	);
 	let (staking_vault, _) = crate::utils::find_associated_token_pda(
 		&STAKING_CONFIG_ADDRESS,
-		p.quote_mint,
-		p.quote_token_program,
+		quote_mint,
+		quote_token_program,
 	);
 	let (reward_accrual, _) =
-		super::generated::pdas::find_reward_accrual_pda(p.quote_mint);
+		super::generated::pdas::find_reward_accrual_pda(quote_mint);
 	let (creator_fee_config, _) =
-		super::pda::find_creator_fee_config_pda(p.base_mint, p.quote_mint);
+		super::pda::find_creator_fee_config_pda(base_mint, quote_mint);
 
 	let create = super::instructions::CreateToken {
 		user: *p.user,
 		payer: *p.payer.unwrap_or(p.user),
 		coin_creator: *p.coin_creator,
 		global_config: super::pda::GLOBAL_CONFIG_ADDRESS,
-		base_mint: *p.base_mint,
-		quote_mint: *p.quote_mint,
+		base_mint: *base_mint,
+		quote_mint: *quote_mint,
 		bonding_curve,
 		base_vault,
 		quote_vault,
@@ -86,7 +89,7 @@ pub fn build_create_token_instruction(
 			super::generated::pdas::WSOL_REWARD_ACCRUAL_ADDRESS,
 		pyth_price_feed: PYTH_SOL_USD_PRICE_ACCOUNT,
 		base_token_program: TOKEN_2022_PROGRAM_ID,
-		quote_token_program: *p.quote_token_program,
+		quote_token_program: *quote_token_program,
 		wsol_token_program: TOKEN_PROGRAM_ID,
 		associated_token_program: ATA_PROGRAM_ID,
 		system_program: SYSTEM_PROGRAM_ID,
@@ -106,12 +109,15 @@ pub fn build_create_token_instruction(
 
 #[cfg(test)]
 mod tests {
-	use solana_address::Address;
+	use solana_address::{Address, address};
+	use solana_instruction::AccountMeta;
 
 	use super::{BuildCreateTokenParams, build_create_token_instruction};
 	use crate::constants::{
-		DEFAULT_PARTNER, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
+		DEFAULT_PARTNER, TOKEN_2022_PROGRAM_ID, TOKEN_DECIMALS,
+		TOKEN_PROGRAM_ID, WSOL_MINT,
 	};
+	use crate::utils::MintInfo;
 
 	const COIN_CREATOR_INDEX: usize = 2;
 	const CREATOR_FEE_CONFIG_INDEX: usize = 9;
@@ -136,11 +142,18 @@ mod tests {
 			user: &user,
 			payer: None,
 			coin_creator: &COIN_CREATOR,
-			base_mint: &base_mint,
-			quote_mint,
+			base_mint_info: &MintInfo::plain(
+				base_mint,
+				TOKEN_2022_PROGRAM_ID,
+				TOKEN_DECIMALS,
+			),
+			quote_mint_info: &MintInfo::plain(
+				*quote_mint,
+				*quote_token_program,
+				6,
+			),
 			partner,
 			platform_config: &platform_config,
-			quote_token_program,
 			name: "Sample Token",
 			symbol: "SMPL",
 			uri: "https://example.com/meta.json",
@@ -261,5 +274,143 @@ mod tests {
 		// `creator_fee_mode`, `creator_fee_bps`, `dex_creator_fee_bps`.
 		assert_eq!(ix.data[97..102], [0u8; 5]);
 		assert_eq!(ix.data.len(), 102);
+	}
+
+	/// The instruction that the builder built when it took `base_mint`.
+	#[test]
+	fn builds_the_instruction_it_built_from_base_mint() {
+		let ix = wsol_instruction(&DEFAULT_PARTNER);
+
+		assert_eq!(ix.program_id, crate::constants::LAUNCHPAD_PROGRAM_ID);
+		assert_eq!(
+			ix.accounts,
+			[
+				AccountMeta::new(
+					address!("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"),
+					true
+				),
+				AccountMeta::new(
+					address!("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi"),
+					true
+				),
+				AccountMeta::new_readonly(
+					address!("LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("H3csa1cgR7zPJdxCzNbS5chYymHMKS3XivDA5nRx4Bdq"),
+					false
+				),
+				AccountMeta::new(
+					address!("8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR"),
+					true
+				),
+				AccountMeta::new_readonly(
+					address!("So11111111111111111111111111111111111111112"),
+					false
+				),
+				AccountMeta::new(
+					address!("ANXdciAmkaGrLUFTfVTiS2k1my7KvGBngDoiLU6yK2Dk"),
+					false
+				),
+				AccountMeta::new(
+					address!("EyR21vk446MMHcLP6z7mQmNNq6FArNrmLvts24hF5DTs"),
+					false
+				),
+				AccountMeta::new(
+					address!("AHsSu3fu8D21tHYxM6x6r8kK2YkrdoDCPkmrS1iMPUMK"),
+					false
+				),
+				AccountMeta::new(
+					address!("BMrF9UWCQwk4bYq9nYsfLWFCVx6UhgLXrxJCABENvd19"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("7rrCurqdWFesbzwtYPo95fM8waTtVXgXwCom45x1sfNX"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("3bycfBeRULfXYqcg3DmiYFBjv6mMVidMuqKdFZJTGdNr"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("11111111111111111111111111111111"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("HsRhbMCEq9ZdswciDsdUEsoGyvKZ7HknXRFWaDLDLpuy"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("9WUowYRb6KAWjWVB5KMmTngBidZXEXgQcQRTXbhxeGbF"),
+					false
+				),
+				AccountMeta::new(
+					address!("B9Z3t5c3AFtbuUfdeK41zGGL3dQ2AkgtGCjTcakZYwFr"),
+					false
+				),
+				AccountMeta::new(
+					address!("91AVurtPdUC2yG3joLoujzC216KAfH5HEKnZEELFMmVH"),
+					false
+				),
+				AccountMeta::new(
+					address!("AyisZJxXz9ywXhMwR3sb3oePxBB6UBvixXycAQCdSgrz"),
+					false
+				),
+				AccountMeta::new(
+					address!("AyisZJxXz9ywXhMwR3sb3oePxBB6UBvixXycAQCdSgrz"),
+					false
+				),
+				AccountMeta::new(
+					address!("91AVurtPdUC2yG3joLoujzC216KAfH5HEKnZEELFMmVH"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("11111111111111111111111111111111"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("FJVebqCthxH6JM8vvkJb7yRYA7Emsib1C1vu4ZePSP3T"),
+					false
+				),
+				AccountMeta::new_readonly(
+					address!("5R1uFyEE4oxqkm7hJDqHq6gXaLVF9dxeF3LF4yz1sfLP"),
+					false
+				),
+			]
+		);
+		let data = [
+			&[84, 52, 204, 228, 24, 140, 234, 75][..],
+			&[4; 32],
+			&12u32.to_le_bytes(),
+			b"Sample Token",
+			&4u32.to_le_bytes(),
+			b"SMPL",
+			&29u32.to_le_bytes(),
+			b"https://example.com/meta.json",
+			&[0; 5],
+		]
+		.concat();
+		assert_eq!(ix.data, data);
 	}
 }

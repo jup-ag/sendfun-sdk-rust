@@ -6,7 +6,7 @@ use super::pda::find_associated_token_pda;
 use crate::constants::TOKEN_2022_PROGRAM_ID;
 use crate::math::amm::{BuyQuote, MintFee, QuoteError, SellQuote};
 
-/// `launchpad::types::TradeDirection`. `.into()` converts it to
+/// `launchpad::types::TradeDirection`. `.into()` converts it to and from
 /// `dex::types::TradeDirection`.
 pub use crate::launchpad::types::TradeDirection;
 
@@ -15,6 +15,15 @@ impl From<TradeDirection> for crate::dex::types::TradeDirection {
 		match direction {
 			TradeDirection::Buy => Self::Buy,
 			TradeDirection::Sell => Self::Sell,
+		}
+	}
+}
+
+impl From<crate::dex::types::TradeDirection> for TradeDirection {
+	fn from(direction: crate::dex::types::TradeDirection) -> Self {
+		match direction {
+			crate::dex::types::TradeDirection::Buy => Self::Buy,
+			crate::dex::types::TradeDirection::Sell => Self::Sell,
 		}
 	}
 }
@@ -46,35 +55,6 @@ pub struct TradeAccounts {
 	pub quote_token_program: Address,
 }
 
-impl TradeAccounts {
-	/// Sets `user`, `payer`, `user_base_account` and `user_quote_account` to
-	/// fixed keys that no wallet holds.
-	#[must_use]
-	pub const fn with_stand_in_trader(self) -> StandInTrade {
-		StandInTrade(Self {
-			user: Address::new_from_array([1; 32]),
-			payer: Address::new_from_array([2; 32]),
-			user_base_account: Address::new_from_array([3; 32]),
-			user_quote_account: Address::new_from_array([4; 32]),
-			..self
-		})
-	}
-}
-
-/// A trade with the keys of [`TradeAccounts::with_stand_in_trader`].
-/// [`MarketHooks::screen`](crate::transfer_hook::MarketHooks::screen) takes
-/// only this type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StandInTrade(TradeAccounts);
-
-impl std::ops::Deref for StandInTrade {
-	type Target = TradeAccounts;
-
-	fn deref(&self) -> &TradeAccounts {
-		&self.0
-	}
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QuoteRequest {
 	pub direction: TradeDirection,
@@ -86,7 +66,7 @@ pub struct QuoteRequest {
 
 /// The transfer fees and the Unix time, in seconds, when the trade lands. Get
 /// each fee from
-/// [`MintState::fee_at`](crate::transfer_hook::MintState::fee_at) with the
+/// [`FeeSchedule::fee_at`](crate::transfer_fee::FeeSchedule::fee_at) with the
 /// landing epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Landing {
@@ -176,14 +156,7 @@ impl fmt::Display for MarketQuoteError {
 	}
 }
 
-impl std::error::Error for MarketQuoteError {
-	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		match self {
-			Self::Quote(error) => Some(error),
-			_ => None,
-		}
-	}
-}
+impl std::error::Error for MarketQuoteError {}
 
 pub(crate) struct TradeStateFields<'a> {
 	pub base_mint: &'a Address,
@@ -234,4 +207,126 @@ pub(crate) fn derive_trade_accounts(
 		user_quote_account,
 		partner_config,
 	}
+}
+
+/// The accounts of one trade that its legs read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TradeLegInput {
+	pub accounts: TradeAccounts,
+	pub direction: TradeDirection,
+}
+
+/// A buy moves quote from the user's account to the quote vault, signed by
+/// `user`, then base from the base vault to the user's account, signed by
+/// the market. A sell moves base in, then quote out. The handler checks that
+/// `user` owns both user accounts. `writes_market`: the program writes the
+/// market before its transfers.
+pub(crate) fn legs_of_trade(
+	input: &TradeLegInput,
+	writes_market: bool,
+) -> crate::transfer_hook::HookLegs {
+	use crate::transfer_hook::{HookLeg, HookLegs};
+
+	let TradeLegInput {
+		accounts: a,
+		direction,
+	} = *input;
+	let into_market = |source, mint, vault| HookLeg {
+		source,
+		mint,
+		destination: vault,
+		authority: a.user,
+		destination_owner: a.market,
+	};
+	let out_of_market = |vault, mint, destination| HookLeg {
+		source: vault,
+		mint,
+		destination,
+		authority: a.market,
+		destination_owner: a.user,
+	};
+	let legs = match direction {
+		TradeDirection::Buy => vec![
+			into_market(a.user_quote_account, a.quote_mint, a.quote_vault),
+			out_of_market(a.base_vault, a.base_mint, a.user_base_account),
+		],
+		TradeDirection::Sell => vec![
+			into_market(a.user_base_account, a.base_mint, a.base_vault),
+			out_of_market(a.quote_vault, a.quote_mint, a.user_quote_account),
+		],
+	};
+	HookLegs {
+		legs,
+		written: if writes_market {
+			vec![a.market]
+		} else {
+			Vec::new()
+		},
+	}
+}
+
+/// The error of a builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BuildError {
+	Quote(QuoteError),
+	Hook(crate::transfer_hook::HookError),
+	/// The base mint is not a Token-2022 mint.
+	BaseNotToken2022(Address),
+	/// The mint has a hook program and no hook. Read it with
+	/// [`MintInfo::load`](super::MintInfo::load).
+	HookNotRead(Address),
+}
+
+impl From<QuoteError> for BuildError {
+	fn from(error: QuoteError) -> Self {
+		Self::Quote(error)
+	}
+}
+
+impl From<crate::math::amm::AmmError> for BuildError {
+	fn from(error: crate::math::amm::AmmError) -> Self {
+		Self::Quote(error.into())
+	}
+}
+
+impl From<crate::transfer_hook::HookError> for BuildError {
+	fn from(error: crate::transfer_hook::HookError) -> Self {
+		Self::Hook(error)
+	}
+}
+
+impl fmt::Display for BuildError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Quote(error) => error.fmt(f),
+			Self::Hook(error) => error.fmt(f),
+			Self::BaseNotToken2022(mint) => {
+				write!(f, "the base mint {mint} is not a Token-2022 mint")
+			}
+			Self::HookNotRead(mint) => {
+				write!(f, "the mint {mint} has a hook program and no hook")
+			}
+		}
+	}
+}
+
+impl std::error::Error for BuildError {}
+
+/// A trade builder's hook inputs.
+pub(crate) struct TradeHookStep<'a> {
+	pub input: TradeLegInput,
+	pub writes_market: bool,
+	pub mints: super::TradeMints<'a>,
+}
+
+pub(crate) fn append_trade_hooks(
+	instruction: solana_instruction::Instruction,
+	step: &TradeHookStep<'_>,
+) -> Result<solana_instruction::Instruction, BuildError> {
+	super::append_hooks(
+		instruction,
+		step.mints,
+		&legs_of_trade(&step.input, step.writes_market),
+	)
 }

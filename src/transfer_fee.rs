@@ -1,12 +1,15 @@
-//! Reads the transfer fee of a Token-2022 mint from raw account data, for the
-//! [`math::amm`](crate::math::amm) quotes.
-//! Cache a `TransferFeeConfig` only while its `transfer_fee_config_authority`
-//! is `None`.
+//! Reads the transfer fee and the pause of a Token-2022 mint from raw account
+//! data.
+//!
+//! The fee is for the [`math::amm`](crate::math::amm) quotes. Cache a
+//! `TransferFeeConfig` only while its `transfer_fee_config_authority` is
+//! `None`.
 
 use bytemuck::Pod;
 use solana_address::Address;
 use solana_program::program_error::ProgramError;
 use spl_token_2022_interface::error::TokenError;
+use spl_token_2022_interface::extension::pausable::PausableConfig;
 use spl_token_2022_interface::extension::{
 	AccountType, BaseStateWithExtensions, Extension, PodStateWithExtensions,
 };
@@ -22,19 +25,32 @@ pub use spl_token_2022_interface::extension::transfer_fee::{
 /// A TLV entry header: the `u16` type, then the `u16` length.
 const TLV_HEADER_LEN: usize = 4;
 
-/// Unpacks a mint and its extensions. `Ok(None)` for an SPL Token mint. Fails
-/// with `ProgramError::IncorrectProgramId` if no token program owns the mint.
+/// Unpacks a mint and its extensions.
+///
+/// `Ok(None)` for an SPL Token mint, which has none. Fails with
+/// `ProgramError::IncorrectProgramId` if no token program owns the mint, and
+/// with another error if its data is not an initialized mint.
 pub fn mint_extensions<'a>(
 	data: &'a [u8],
 	owner: &Address,
 ) -> Result<Option<PodStateWithExtensions<'a, PodMint>>, ProgramError> {
 	if owner == &TOKEN_PROGRAM_ID {
+		spl_token_mint(data)?;
 		return Ok(None);
 	}
 	if owner != &TOKEN_2022_PROGRAM_ID {
 		return Err(ProgramError::IncorrectProgramId);
 	}
 	PodStateWithExtensions::<PodMint>::unpack(data).map(Some)
+}
+
+/// An SPL Token mint: the base mint of Token-2022, with nothing after it.
+/// `unpack` refuses one that is not initialized.
+pub(crate) fn spl_token_mint(data: &[u8]) -> Result<&PodMint, ProgramError> {
+	if data.len() != size_of::<PodMint>() {
+		return Err(ProgramError::InvalidAccountData);
+	}
+	Ok(PodStateWithExtensions::<PodMint>::unpack(data)?.base)
 }
 
 /// Reads the mint extension `V`.
@@ -97,6 +113,46 @@ pub fn mint_fee(fee: &TransferFee) -> MintFee {
 	}
 }
 
+/// The fees of a mint's `TransferFeeConfig`, and the epoch of the read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeSchedule {
+	pub older: MintFee,
+	pub newer: MintFee,
+	/// The first epoch of `newer`.
+	pub newer_epoch: u64,
+	/// The epoch the mint was read at.
+	pub read_epoch: u64,
+}
+
+impl FeeSchedule {
+	/// The schedule of `config`, read at `read_epoch`.
+	pub(crate) fn of(config: &TransferFeeConfig, read_epoch: u64) -> Self {
+		Self {
+			older: mint_fee(&config.older_transfer_fee),
+			newer: mint_fee(&config.newer_transfer_fee),
+			newer_epoch: config.newer_transfer_fee.epoch.into(),
+			read_epoch,
+		}
+	}
+
+	/// The fee at `read_epoch`. Builders use this.
+	#[must_use]
+	pub const fn fee(&self) -> MintFee {
+		self.fee_at(self.read_epoch)
+	}
+
+	/// The fee at `epoch`, as SPL `get_epoch_fee`: `newer` when
+	/// `epoch >= newer_epoch`, else `older`.
+	#[must_use]
+	pub const fn fee_at(&self, epoch: u64) -> MintFee {
+		if epoch >= self.newer_epoch {
+			self.newer
+		} else {
+			self.older
+		}
+	}
+}
+
 /// The transfer fee of a mint at `epoch`. `Ok(None)` only when the mint has no
 /// `TransferFeeConfig`. A 0 bps config gives `Some`.
 pub fn mint_fee_at_epoch(
@@ -109,6 +165,16 @@ pub fn mint_fee_at_epoch(
 	};
 	Ok(extension::<TransferFeeConfig>(&mint)?
 		.map(|config| mint_fee(config.get_epoch_fee(epoch))))
+}
+
+/// `true` when the mint's `PausableConfig` is paused. Token-2022 then fails
+/// every transfer of the mint. An SPL Token mint cannot be paused.
+pub fn mint_paused(data: &[u8], owner: &Address) -> Result<bool, ProgramError> {
+	let Some(mint) = mint_extensions(data, owner)? else {
+		return Ok(false);
+	};
+	Ok(extension::<PausableConfig>(&mint)?
+		.is_some_and(|config| bool::from(config.paused)))
 }
 
 #[cfg(test)]
@@ -190,9 +256,66 @@ mod tests {
 	fn the_owner_picks_the_reader() {
 		let image = tlv_image(&[(FEE_TYPE, fee_payload(None))]);
 		assert_eq!(fee(&image), Ok(NEWER));
-		assert_eq!(mint_fee_at_epoch(&image, &TOKEN_PROGRAM_ID, 7), Ok(None));
+		// An SPL Token mint is the 82-byte base mint alone: no extension.
+		let mut spl_mint = [0; 82];
+		spl_mint[45] = 1;
+		assert_eq!(
+			mint_fee_at_epoch(&spl_mint, &TOKEN_PROGRAM_ID, 7),
+			Ok(None)
+		);
+		// SPL Token never writes a TLV region.
+		assert_eq!(
+			mint_fee_at_epoch(&image, &TOKEN_PROGRAM_ID, 7),
+			Err(ProgramError::InvalidAccountData)
+		);
+		assert_eq!(
+			mint_fee_at_epoch(&spl_mint.map(|_| 0), &TOKEN_PROGRAM_ID, 7),
+			Err(ProgramError::UninitializedAccount)
+		);
 		assert_eq!(
 			mint_fee_at_epoch(&image, &crate::constants::SYSTEM_PROGRAM_ID, 7),
+			Err(ProgramError::IncorrectProgramId)
+		);
+	}
+
+	const PAUSABLE_TYPE: u16 = 26;
+
+	fn pausable_payload(paused: bool) -> Vec<u8> {
+		bytemuck::bytes_of(&PausableConfig {
+			paused: paused.into(),
+			..PausableConfig::default()
+		})
+		.to_vec()
+	}
+
+	#[test]
+	fn the_pause_reads_off_the_pausable_config() {
+		for paused in [false, true] {
+			let mut entries = other_extensions();
+			entries.push((PAUSABLE_TYPE, pausable_payload(paused)));
+			assert_eq!(
+				mint_paused(&tlv_image(&entries), &TOKEN_2022_PROGRAM_ID),
+				Ok(paused),
+				"paused {paused}"
+			);
+		}
+		assert_eq!(
+			mint_paused(
+				&tlv_image(&other_extensions()),
+				&TOKEN_2022_PROGRAM_ID
+			),
+			Ok(false)
+		);
+	}
+
+	#[test]
+	fn the_owner_picks_the_pause_reader() {
+		let mut spl_mint = [0; 82];
+		spl_mint[IS_INITIALIZED_OFFSET] = 1;
+		assert_eq!(mint_paused(&spl_mint, &TOKEN_PROGRAM_ID), Ok(false));
+		let paused = tlv_image(&[(PAUSABLE_TYPE, pausable_payload(true))]);
+		assert_eq!(
+			mint_paused(&paused, &crate::constants::SYSTEM_PROGRAM_ID),
 			Err(ProgramError::IncorrectProgramId)
 		);
 	}
@@ -329,6 +452,70 @@ mod tests {
 				fee(&image),
 				Err(ProgramError::InvalidArgument),
 				"payload length {length}"
+			);
+		}
+	}
+
+	const OLDER: MintFee = MintFee {
+		bps: 100,
+		maximum_fee: 1_000,
+	};
+
+	/// The schedule of [`fee_payload`]: `OLDER` before epoch 7, then `NEWER`.
+	fn schedule(read_epoch: u64) -> FeeSchedule {
+		let config: TransferFeeConfig =
+			bytemuck::pod_read_unaligned(&fee_payload(None));
+		FeeSchedule::of(&config, read_epoch)
+	}
+
+	#[test]
+	fn a_schedule_holds_both_entries_and_the_read_epoch() {
+		assert_eq!(
+			schedule(6),
+			FeeSchedule {
+				older: OLDER,
+				newer: NEWER.unwrap(),
+				newer_epoch: 7,
+				read_epoch: 6,
+			}
+		);
+	}
+
+	#[test]
+	fn the_newer_fee_applies_from_newer_epoch() {
+		let schedule = schedule(0);
+		assert_eq!(schedule.fee_at(6), OLDER);
+		assert_eq!(schedule.fee_at(7), NEWER.unwrap());
+		assert_eq!(schedule.fee_at(8), NEWER.unwrap());
+		assert_eq!(schedule.fee_at(0), OLDER);
+		assert_eq!(schedule.fee_at(u64::MAX), NEWER.unwrap());
+	}
+
+	#[test]
+	fn fee_is_the_fee_at_the_read_epoch() {
+		for (read_epoch, fee) in [
+			(0, OLDER),
+			(6, OLDER),
+			(7, NEWER.unwrap()),
+			(8, NEWER.unwrap()),
+		] {
+			let schedule = schedule(read_epoch);
+			assert_eq!(schedule.fee(), fee, "read at {read_epoch}");
+			assert_eq!(schedule.fee(), schedule.fee_at(read_epoch));
+		}
+	}
+
+	/// SPL's `get_epoch_fee` picks the same entry at every epoch.
+	#[test]
+	fn fee_at_matches_get_epoch_fee() {
+		let config: TransferFeeConfig =
+			bytemuck::pod_read_unaligned(&fee_payload(None));
+		let schedule = FeeSchedule::of(&config, 0);
+		for epoch in [0, 5, 6, 7, 8, u64::MAX] {
+			assert_eq!(
+				schedule.fee_at(epoch),
+				mint_fee(config.get_epoch_fee(epoch)),
+				"epoch {epoch}"
 			);
 		}
 	}

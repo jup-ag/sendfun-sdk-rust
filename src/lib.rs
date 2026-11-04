@@ -82,6 +82,10 @@ pub mod transfer_hook;
 
 pub mod utils;
 
+/// The Token-2022 interface that `transfer_fee::mint_extensions` and
+/// `transfer_fee::extension` take their types from.
+pub use spl_token_2022_interface;
+
 #[cfg(test)]
 mod tests {
 

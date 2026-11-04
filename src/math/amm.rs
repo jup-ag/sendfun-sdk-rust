@@ -82,14 +82,7 @@ impl fmt::Display for QuoteError {
 	}
 }
 
-impl std::error::Error for QuoteError {
-	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		match self {
-			Self::Amm(error) => Some(error),
-			_ => None,
-		}
-	}
-}
+impl std::error::Error for QuoteError {}
 
 fn validate_mint_fee(fee: MintFee) -> Result<(), QuoteError> {
 	if u128::from(fee.bps) > BPS_DIVISOR {
@@ -317,9 +310,14 @@ pub fn buy_exact_out_with_fees(args: BuyArgs) -> Result<BuyQuote, QuoteError> {
 	}
 
 	let base_out_of_vault = gross_up(base_to_user, args.base_fee)?;
-	let base_amount = args
-		.base_reserve_cap
-		.map_or(base_out_of_vault, |cap| base_out_of_vault.min(cap));
+	let base_amount = match args.base_reserve_cap {
+		// The program grosses the buyer's net up again. That gross can be
+		// below the cap.
+		Some(cap) if base_out_of_vault > cap => {
+			gross_up(amount_after_fee(cap, args.base_fee)?, args.base_fee)?
+		}
+		_ => base_out_of_vault,
+	};
 
 	let bought = buy_exact_out(AmmInput {
 		amount: base_amount,
@@ -1113,6 +1111,30 @@ mod transfer_fee_tests {
 				0,
 				1_000_000_000_000,
 				30_333_365,
+			],
+		);
+	}
+
+	/// The cap and one unit less net the same amount.
+	#[test]
+	fn buy_exact_out_over_the_cap_sends_the_gross_of_what_the_cap_nets() {
+		let quote = buy_exact_out_with_fees(BuyArgs {
+			amm: amm(20_000_000_000_000),
+			quote_fee: None,
+			base_fee: Some(BASE_100_BPS),
+			base_reserve_cap: Some(10_000_000_000_001),
+		})
+		.unwrap();
+		assert_buy(
+			&quote,
+			[
+				10_000_000_000_000,
+				306_091_217,
+				3_060_913,
+				100_000_000_000,
+				0,
+				9_900_000_000_000,
+				306_091_217,
 			],
 		);
 	}

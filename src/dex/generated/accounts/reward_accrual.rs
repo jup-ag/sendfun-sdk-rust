@@ -48,9 +48,14 @@ pub struct RewardAccrual {
 	pub total_deposited: u64,
 	#[cfg_attr(
 		feature = "serde",
+		serde(with = "serde_with::As::<serde_with::DisplayFromStr>")
+	)]
+	pub acc_remainder: u64,
+	#[cfg_attr(
+		feature = "serde",
 		serde(with = "serde_with::As::<serde_with::Bytes>")
 	)]
-	pub reserved: [u8; 64],
+	pub reserved: [u8; 56],
 }
 
 pub const REWARD_ACCRUAL_DISCRIMINATOR: [u8; 8] =

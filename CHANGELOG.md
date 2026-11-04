@@ -1,5 +1,50 @@
 # Changelog
 
+## 4.0.0
+
+### Features
+
+- launchpad, dex: Add `acc_remainder` to `RewardAccrual`.
+- utils: Add `MintInfo`, the mint data that the builders and `route::trade` take. It is `#[non_exhaustive]`. Make it with `MintInfo::load`, `MintInfo::load_at`, `MintInfo::plain` or `MintInfo::launch`.
+- utils: Add `MintInfo::validation_address`, `MintInfo::missing` and `MintInfo::insert`. `missing` names the hook accounts to fetch, and `insert` records each fetched account.
+- utils: Add `BuildError`, with `Quote`, `Hook`, `BaseNotToken2022` and `HookNotRead`.
+- transfer_fee: Add `FeeSchedule`.
+- constants: Add `WSOL_MINT_INFO`, `USDC_MINT_INFO` and `CLOCK_SYSVAR_ID`.
+- transfer_hook: Add `HookState`, `FetchedAccount` and `Fetched`.
+- transfer_hook: Add `HookError::MalformedMint` and `Unresolvable::ExtraUnresolved`.
+- transfer_hook: Add `route::trade` for routers, with `TradeRoute`, `Route`, `TradeProgram` and `Unroutable`.
+- transfer_hook: Add `route::screen` and `Screen`. `screen` checks a trade direction for any trader. It runs `route::trade` for two stand-in traders.
+- transfer_hook: Add `route::MarketLoad`, `MarketLoadArgs` and `LoadedMarket`. `MarketLoad` loads and screens a market at each router update. `MarketLoad::missing` names the accounts to fetch. `MarketLoad::finish` gives each direction's `Screen`, the cache that a swap resolves from, and the accounts to declare for the next update.
+- transfer_hook: `route::trade` refuses a `MintInfo` of another mint (`Unroutable::MintMismatch`) and a base mint that is not a Token-2022 mint (`Unroutable::BaseNotToken2022`).
+- transfer_hook: `route::trade` refuses a `MintInfo` with a `hook_program` and no `hook` (`Unroutable::HookNotRead`), as the builders do.
+- transfer_hook: `route::trade` refuses a trade whose `quote_token_program` is not the token program of the quote `MintInfo` (`Unroutable::QuoteTokenProgramMismatch`).
+- utils: Add `From<dex::types::TradeDirection>` for `utils::TradeDirection`.
+- launchpad, dex: The trade and migrate builders append the transfer-hook accounts.
+- Re-export `spl_token_2022_interface`.
+- transfer_fee: Add `mint_paused`, which reads whether a mint is paused.
+
+### Fixes
+
+- math: `amm::buy_exact_out_with_fees` over `base_reserve_cap` quotes the amount the program sends.
+- transfer_fee: `mint_extensions` and `mint_fee_at_epoch` refuse an SPL Token account that is not a mint.
+
+### Breaking
+
+- launchpad, dex: The `trade` params take `base_mint_info` and `quote_mint_info` in place of `base_mint`, `quote_mint`, `quote_token_program`, `quote_fee` and `base_fee`.
+- launchpad, dex: The trade builders and `build_migrate_instruction` return `BuildError`. A base mint that is not a Token-2022 mint gives `BuildError::BaseNotToken2022`.
+- launchpad, dex: `buy_exact_in`, `buy_exact_out`, `sell_exact_in` and `sell_exact_out` return `BuildError` in place of `QuoteError`.
+- launchpad, dex: Decrease `reserved` in `RewardAccrual` from 64 to 56 bytes.
+- launchpad, dex: A `MintInfo` with a `hook_program` and no `hook` gives `BuildError::HookNotRead`.
+- launchpad: `create::BuildCreateTokenParams` takes `base_mint_info` and `quote_mint_info` in place of `base_mint`, `quote_mint` and `quote_token_program`.
+- launchpad: `migrate::BuildMigrateParams` takes `base_mint_info` and `quote_mint_info` in place of `base_mint`, `quote_mint` and `quote_token_program`.
+- transfer_hook: `MintState`, `MarketHooks` and `Hook` are not public. Use `utils::MintInfo`.
+- transfer_hook: `MintInfo` does not hold `MintState.paused`, and `route::trade` does not check the pause. Read the pause with `transfer_fee::mint_paused`.
+- transfer_hook: `HookError::NotLoaded` holds the addresses to fetch. `HookError` is not `Copy`.
+- transfer_hook: Remove `HookPlan`, `HookSwap`, `Unloaded` and `Clash`. Use the builders or `route::trade`.
+- transfer_hook: Remove `Unresolvable::ExtraSigns`, `Unresolvable::Clash` and `HookError::Clash`.
+- utils: Remove `StandInTrade` and `TradeAccounts::with_stand_in_trader`. `route::screen` runs the stand-in traders.
+- math, utils: `QuoteError::source` and `MarketQuoteError::source` return `None`, not the inner error.
+
 ## 3.0.0
 
 ### Features

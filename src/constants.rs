@@ -1,5 +1,7 @@
 use solana_address::Address;
 
+use crate::utils::MintInfo;
+
 pub use crate::dex::generated::programs::SEND_DEX_ID as DEX_PROGRAM_ID;
 pub use crate::launchpad::generated::programs::SEND_LAUNCHPAD_ID as LAUNCHPAD_PROGRAM_ID;
 pub use crate::nexus::generated::programs::SEND_NEXUS_ID as NEXUS_PROGRAM_ID;
@@ -23,6 +25,10 @@ pub const TOKEN_2022_PROGRAM_ID: Address =
 pub const ATA_PROGRAM_ID: Address =
 	solana_address::address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
+/// The `Clock` sysvar. Read it with the mints for `MintInfo::load`.
+pub const CLOCK_SYSVAR_ID: Address =
+	solana_address::address!("SysvarC1ock11111111111111111111111111111111");
+
 pub const DEFAULT_PARTNER: Address = SYSTEM_PROGRAM_ID;
 
 pub const PYTH_SOL_USD_PRICE_ACCOUNT: Address =
@@ -30,6 +36,14 @@ pub const PYTH_SOL_USD_PRICE_ACCOUNT: Address =
 
 pub const STAKING_WSOL_VAULT_ADDRESS: Address =
 	solana_address::address!("AyisZJxXz9ywXhMwR3sb3oePxBB6UBvixXycAQCdSgrz");
+
+/// The mint info of WSOL.
+pub const WSOL_MINT_INFO: MintInfo =
+	MintInfo::plain(WSOL_MINT, TOKEN_PROGRAM_ID, 9);
+
+/// The mint info of USDC.
+pub const USDC_MINT_INFO: MintInfo =
+	MintInfo::plain(USDC_MINT, TOKEN_PROGRAM_ID, 6);
 
 #[cfg(test)]
 mod tests {
