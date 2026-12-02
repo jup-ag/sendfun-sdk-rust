@@ -31,9 +31,13 @@ solana-address = { version = "^2.2", features = ["borsh", "copy", "curve25519", 
 solana-instruction = "^3"
 solana-program = "^3"
 spl-discriminator = "0.5.1"
-spl-tlv-account-resolution = "0.11.4"
+# jup-ag fork: loosened from 0.11.4 so jupiter-core-rs's patched 0.11.1 satisfies it.
+spl-tlv-account-resolution = "0.11.1"
 spl-token-2022-interface = "3.1.1"
-spl-type-length-value = "0.9.1"
+# jup-ag fork: jupiter-core-rs's patched spl-tlv-account-resolution takes this crate from the
+# solana-program/libraries git rev, which jupiter-core-rs does not patch on crates.io. Take it from
+# the same rev so `TlvStateBorrowed` is one type. Keep in step with jupiter-core-rs.
+spl-type-length-value = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
 thiserror = "^2"
 
 [features]
@@ -86,3 +90,13 @@ arithmetic_side_effects = "warn"
 # Not a workspace member: the empty table keeps cargo from adopting an
 # enclosing workspace when this tree is built inside one.
 [workspace]
+
+# jup-ag fork: mirrors jupiter-core-rs's `[patch.crates-io]` for the solana-program/libraries
+# crates, so this crate builds and tests standalone against what jupiter-core-rs links. Ignored
+# when this crate is a dependency: only the root workspace's patches apply.
+[patch.crates-io]
+spl-discriminator = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
+spl-discriminator-derive = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
+spl-discriminator-syn = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
+spl-pod = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
+spl-tlv-account-resolution = { git = "https://github.com/solana-program/libraries", rev = "5995023bf57147d5ba10d8f8c9cca960c8bb4719" }
